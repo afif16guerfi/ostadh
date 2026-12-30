@@ -1,0 +1,1 @@
+{"name":"ostadh-mutamayiz","version":"1.0.0","private":true,"scripts":{"start":"node server.js","restore":"node restore.js"},"engines":{"node":">=18"},"dependencies":{"bcryptjs":"^2.4.3","exceljs":"^4.4.0","mathjs":"^13.2.0","express":"^4.19.2","express-rate-limit":"^7.4.0","helmet":"^7.1.1","jsonwebtoken":"^9.0.2","mongodb":"^6.8.0"}}

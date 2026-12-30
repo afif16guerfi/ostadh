@@ -1,0 +1,141 @@
+const express=require('express'),bcrypt=require('bcryptjs'),jwt=require('jsonwebtoken'),{MongoClient,ObjectId,GridFSBucket}=require('mongodb');
+const {MONGODB_URI,JWT_SECRET,ADMIN_PASSWORD,PORT=3000}=process.env;
+if(!MONGODB_URI||!JWT_SECRET)throw Error('MONGODB_URI و JWT_SECRET مطلوبان');
+const app=express();app.set('trust proxy',1);
+app.use(require('helmet')({contentSecurityPolicy:{directives:{frameSrc:['blob:','https://drive.google.com','https://docs.google.com']}}}),express.json({limit:'1mb'}),express.static('public'));
+app.get('/vendor/math.js',(q,s)=>s.sendFile(__dirname+'/node_modules/mathjs/lib/browser/math.js'));
+app.get('/vendor/exceljs.js',(q,s)=>s.sendFile(__dirname+'/node_modules/exceljs/dist/exceljs.min.js'));
+let db;const c=n=>db.collection(n);
+const fail=(status,msg)=>{throw Object.assign(Error(msg),{status})};
+const id=v=>ObjectId.isValid(v)?new ObjectId(v):fail(400,'معرّف غير صالح');
+const text=(v,min=1,max=80)=>{v=String(v??'').trim();return v.length>=min&&v.length<=max?v:fail(400,'تحقق من الحقول المدخلة')};
+const route=(method,path,role,fn)=>app[method]('/api'+path,async(q,s)=>{try{
+ if(role){let t;try{t=jwt.verify((q.headers.authorization||'').slice(7),JWT_SECRET)}catch{fail(401,'سجّل الدخول')}
+  q.user=await c('users').findOne({_id:id(t.id),active:true});
+  if(!q.user||(t.pv||0)!==(q.user.pv||0))fail(401,'سجّل الدخول من جديد');if(role!=='any'&&q.user.role!==role)fail(403,'غير مسموح')}
+ const out=await fn(q)??{ok:1};
+ // سجل العمليات الإدارية، دون محتوى الطلب حتى لا تُحفظ كلمات المرور
+ if(q.user?.role==='admin'&&method!=='get')await c('audit').insertOne({uid:q.user._id,action:method.toUpperCase()+' '+q.path,at:new Date()}).catch(console.error);
+ typeof out==='function'?out(s):s.json(out);
+}catch(e){if(!e.status)console.error(e);s.status(e.status||500).json({error:e.status?e.message:'خطأ في الخادم'})}});
+app.use(['/api/login','/api/me/password'],require('express-rate-limit')({windowMs:9e5,max:20}));
+route('post','/login',null,async q=>{const u=await c('users').findOne({username:String(q.body.username),active:true});
+ if(!u||!await bcrypt.compare(String(q.body.password),u.hash))fail(401,'اسم المستخدم أو كلمة المرور خطأ');
+ return{token:jwt.sign({id:u._id,pv:u.pv||0},JWT_SECRET,{expiresIn:'12h'}),user:{name:u.name,role:u.role}}});
+route('get','/users','admin',()=>c('users').find({},{projection:{name:1,username:1,role:1,active:1}}).toArray());
+route('post','/users','admin',async q=>{const{name,username,password}=q.body;
+ await c('users').insertOne({name:text(name),username:text(username,3),hash:await bcrypt.hash(text(password,8),10),role:'teacher',active:true}).catch(e=>fail(400,e.code===11000?'اسم المستخدم مستعمل':'تعذر الإنشاء'))});
+route('put','/users/:id/active','admin',async q=>{await c('users').updateOne({_id:id(q.params.id),role:'teacher'},{$set:{active:!!q.body.active}})});
+route('get','/years','any',()=>c('years').find().sort({start:-1}).toArray());
+route('post','/years','admin',async q=>{const{name,start,end}=q.body;
+ if(!/^\d{4}\/\d{4}$/.test(name)||!start||!end||end<=start)fail(400,'تحقق من اسم السنة والتاريخين');
+ const first=!await c('years').countDocuments();
+ await c('years').insertOne({name,start,end,current:first}).catch(()=>fail(400,'السنة موجودة'))});
+route('put','/years/:id/current','admin',async q=>{const y=id(q.params.id);if(!await c('years').findOne({_id:y}))fail(404,'غير موجودة');
+ await c('years').updateMany({},[{$set:{current:{$eq:['$_id',y]}}}])});
+// كل قراءة وكتابة مقيدة بالأستاذ والسنة
+const scope=async(q,write)=>{const y=await c('years').findOne({_id:id(q.query.year)});if(!y)fail(404,'سنة غير موجودة');
+ if(write&&!y.current)fail(403,'الأرشيف للقراءة فقط');return{uid:q.user._id,yid:y._id}};
+const myClass=async(q,write)=>{const s=await scope(q,write),k=await c('classes').findOne({_id:id(q.params.id),...s});return k?{...s,cid:k._id}:fail(404,'القسم غير موجود')};
+route('get','/classes','teacher',async q=>c('classes').find(await scope(q)).sort({name:1}).toArray());
+route('post','/classes','teacher',async q=>{await c('classes').insertOne({...await scope(q,true),name:text(q.body.name),subject:text(q.body.subject)})});
+route('delete','/classes/:id','teacher',async q=>{const k=await myClass(q,true);
+ if(await c('enrollments').countDocuments({cid:k.cid})||await c('logs').countDocuments({cid:k.cid})||await c('attendance').countDocuments({cid:k.cid}))fail(400,'للقسم تلاميذ أو دروس مسجلة');await c('slots').deleteMany({cid:k.cid});await c('plans').deleteMany({cid:k.cid});await c('classes').deleteOne({_id:k.cid})});
+route('get','/classes/:id/students','teacher',async q=>c('enrollments').find(await myClass(q)).sort({name:1}).toArray());
+route('post','/classes/:id/students','teacher',async q=>{const k=await myClass(q,true);
+ const names=[].concat(q.body.names).map(n=>String(n).trim()).filter(Boolean).slice(0,60).map(n=>text(n));if(!names.length)fail(400,'أدخل اسماً');
+ const r=await c('students').insertMany(names.map(name=>({uid:k.uid,name})));
+ await c('enrollments').insertMany(names.map((name,i)=>({...k,sid:r.insertedIds[i],name})))});
+route('delete','/classes/:id/students/:eid','teacher',async q=>{const k=await myClass(q,true);await c('enrollments').deleteOne({...k,_id:id(q.params.eid)})});
+route('put','/classes/:id/grades/:eid','teacher',async q=>{const k=await myClass(q,true),{term,cc,f,t}=q.body;
+ if(![1,2,3].includes(term)||!Array.isArray(cc)||cc.length!==5)fail(400,'بيانات غير صالحة');
+ const n=(v,max)=>{if(v===''||v==null)return null;const x=Number(String(v).replace(',','.'));return x>=0&&x<=max?x:fail(400,'علامة خارج المجال 0 - '+max)};
+ const r=await c('enrollments').updateOne({...k,_id:id(q.params.eid)},{$set:{['g.t'+term]:{cc:cc.map(v=>n(v,4)),f:n(f,20),t:n(t,20)}}});if(!r.matchedCount)fail(404,'التلميذ غير موجود')});
+route('put','/classes/:id/formula','teacher',async q=>{const k=await myClass(q,true),formula=text(q.body.formula,1,200);
+ try{require('./public/formula').evalFormula(formula,{cc:1,f:1,t:1,k1:1,k2:1,k3:1,k4:1,k5:1})}catch(e){fail(400,e.message)}
+ await c('classes').updateOne({_id:k.cid},{$set:{formula}})});
+const hm=v=>/^([01]\d|2[0-3]):[0-5]\d$/.test(v)?v:fail(400,'توقيت غير صالح');
+route('get','/slots','teacher',async q=>c('slots').find(await scope(q)).sort({day:1,start:1}).toArray());
+route('post','/slots','teacher',async q=>{const s=await scope(q,true),day=Number(q.body.day),start=hm(q.body.start),end=hm(q.body.end);
+ if(!Number.isInteger(day)||day<0||day>6||end<=start)fail(400,'تحقق من اليوم والتوقيت');
+ const k=await c('classes').findOne({_id:id(q.body.cid),...s});if(!k)fail(404,'القسم غير موجود');
+ if(await c('slots').findOne({...s,day,start:{$lt:end},end:{$gt:start}}))fail(400,'تتداخل مع حصة أخرى');
+ await c('slots').insertOne({...s,day,start,end,cid:k._id})});
+route('delete','/slots/:id','teacher',async q=>{await c('slots').deleteOne({...await scope(q,true),_id:id(q.params.id)})});
+route('get','/logs','teacher',async q=>c('logs').find(await scope(q)).sort({date:-1,start:1}).limit(2000).toArray());
+route('put','/logs','teacher',async q=>{const s=await scope(q,true),b=q.body,date=String(b.date),y=await c('years').findOne({_id:s.yid});
+ if(!/^\d{4}-\d\d-\d\d$/.test(date)||date<y.start||date>y.end)fail(400,'التاريخ خارج السنة الدراسية');
+ const slot=await c('slots').findOne({...s,_id:id(b.slot)});if(!slot||new Date(date).getUTCDay()!==slot.day)fail(400,'الحصة لا توافق هذا اليوم');
+ const k=await c('classes').findOne({_id:slot.cid,...s});
+ const f={};for(const n of ['unit','activity','title','notes'])f[n]=text(b[n],0,n==='notes'?1000:200);
+ if(!['done','missed','cancelled'].includes(b.status))fail(400,'حالة غير صالحة');
+ // نسخة من اسم القسم والتوقيت حتى لا يتغير السجل بتغيّر الجدول
+ await c('logs').updateOne({...s,date,slot:slot._id},{$set:{...f,status:b.status,cid:k._id,cls:k.name,subject:k.subject,start:slot.start,end:slot.end}},{upsert:true})});
+route('get','/attendance','teacher',async q=>c('attendance').find(await scope(q)).sort({date:1,start:1}).limit(3000).toArray());
+route('put','/attendance','teacher',async q=>{const s=await scope(q,true),date=String(q.body.date),y=await c('years').findOne({_id:s.yid});
+ const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Algiers'}).format(new Date());
+ if(!/^\d{4}-\d\d-\d\d$/.test(date)||date<y.start||date>y.end||date>today)fail(400,'التاريخ غير صالح');
+ const slot=await c('slots').findOne({...s,_id:id(q.body.slot)});if(!slot||new Date(date).getUTCDay()!==slot.day)fail(400,'الحصة لا توافق هذا اليوم');
+ if(await c('logs').findOne({...s,date,slot:slot._id,status:{$in:['missed','cancelled']}}))fail(400,'الحصة مسجلة كملغاة أو غير منجزة');
+ const k=await c('classes').findOne({_id:slot.cid,...s}),list=await c('enrollments').find({...s,cid:k._id}).sort({name:1}).toArray();
+ const old=await c('attendance').findOne({...s,date,slot:slot._id}),marked=new Set([].concat(q.body.absent).map(String));
+ // قائمة الحاضرين والغائبين تُحفظ بالأسماء حتى يبقى الأرشيف كاملاً
+ const roster=new Map((old?.roster||[]).map(r=>[r.eid,r]));
+ for(const e of list)roster.set(String(e._id),{eid:String(e._id),name:e.name});
+ const all=[...roster.values()].map(r=>({...r,absent:marked.has(r.eid)}));
+ await c('attendance').updateOne({...s,date,slot:slot._id},{$set:{roster:all,cid:k._id,cls:k.name,subject:k.subject,start:slot.start,end:slot.end}},{upsert:true})});
+route('get','/classes/:id/plans','teacher',async q=>c('plans').find(await myClass(q)).sort({title:1}).toArray());
+route('put','/classes/:id/plans','teacher',async q=>{const k=await myClass(q,true),title=text(q.body.title,1,60),{rows,seats}=q.body;
+ if(!Array.isArray(rows)||!rows.length||rows.length>12||!rows.every(n=>Number.isInteger(n)&&n>0&&n<=10))fail(400,'صفوف غير صالحة');
+ if(!Array.isArray(seats)||seats.length!==rows.reduce((a,b)=>a+b,0)*2)fail(400,'مقاعد غير صالحة');
+ const names=new Map((await c('enrollments').find(k).toArray()).map(e=>[String(e._id),e.name])),used=new Set();
+ const clean=seats.map(e=>names.has(e)&&!used.has(e)&&used.add(e)?{eid:e,name:names.get(e)}:null);
+ await c('plans').updateOne({...k,title},{$set:{rows,seats:clean}},{upsert:true})});
+route('delete','/classes/:id/plans/:pid','teacher',async q=>{const k=await myClass(q,true);await c('plans').deleteOne({...k,_id:id(q.params.pid)})});
+// المذكرات: لا ترتبط بأي سنة دراسية
+const bucket=()=>new GridFSBucket(db);
+const memo=async b=>{const m={};for(const[n,min,max]of[['section',1,60],['level',1,60],['branch',0,60],['unit',1,60],['name',1,150],['teacher',0,80],['subject',0,80],['description',0,500]])m[n]=text(b[n],min,max);
+ const u=String(b.link||'').trim();if(u&&(!/^https:\/\/(drive|docs)\.google\.com\/[^\s]+$/.test(u)||u.length>500))fail(400,'رابط Google Drive غير صحيح');
+ const fileId=b.fileId?id(b.fileId):null;const file=fileId&&await bucket().find({_id:fileId}).next();if(fileId&&!file)fail(400,'الملف غير موجود');
+ if(!u&&!file)fail(400,'أضف رابطاً أو ارفع ملفاً');return{...m,link:u,fileId,fileName:file?.filename||''}};
+const dropFile=async f=>{if(f&&!await c('memos').findOne({fileId:f}))await bucket().delete(f).catch(console.error)};
+route('get','/memos','any',()=>c('memos').find().sort({section:1,level:1,branch:1,unit:1,name:1}).toArray());
+route('post','/memos','admin',async q=>{await c('memos').insertOne({...await memo(q.body),createdAt:new Date()})});
+route('put','/memos/:id','admin',async q=>{const old=await c('memos').findOne({_id:id(q.params.id)});if(!old)fail(404,'المذكرة غير موجودة');await c('memos').updateOne({_id:old._id},{$set:await memo(q.body)});await dropFile(old.fileId)});
+route('delete','/memos/:id','admin',async q=>{const old=await c('memos').findOneAndDelete({_id:id(q.params.id)});await dropFile(old?.fileId)});
+// الملفات محفوظة في GridFS، والنوع يُتحقق منه بمحتوى الملف لا باسمه
+app.use('/api/files',express.raw({type:'application/octet-stream',limit:'10mb'}));
+route('post','/files','admin',async q=>{const data=q.body,name=text(q.query.name,1,150),ext=name.split('.').pop().toLowerCase();
+ const magic={pdf:'25504446',docx:'504b0304',doc:'d0cf11e0'};
+ if(!Buffer.isBuffer(data)||!Object.hasOwn(magic,ext)||data.subarray(0,4).toString('hex')!==magic[ext])fail(400,'يُقبل PDF أو DOC أو DOCX فقط');
+ const up=bucket().openUploadStream(name);await new Promise((ok,no)=>up.on('error',no).on('finish',ok).end(data));return{id:up.id}});
+route('get','/files/:id','any',async q=>{const file=await bucket().find({_id:id(q.params.id)}).next();if(!file)fail(404,'الملف غير موجود');
+ return s=>{s.type(file.filename);s.attachment(file.filename);bucket().openDownloadStream(file._id).on('error',()=>s.destroy()).pipe(s)}});
+route('get','/me','any',q=>({name:q.user.name,profile:q.user.profile||{}}));
+route('put','/me','any',async q=>{const b=q.body,profile={};
+ for(const n of ['dir','school','type','subject','phone','email'])profile[n]=text(b[n],0,100);
+ const photo=String(b.photo||'');if(photo&&(!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(photo)||photo.length>100000))fail(400,'صورة غير صالحة');
+ await c('users').updateOne({_id:q.user._id},{$set:{name:text(b.name),profile:{...profile,photo}}})});
+const newPass=async(uid,password,pv)=>c('users').updateOne({_id:uid},{$set:{hash:await bcrypt.hash(text(password,8,72),10),pv:pv+1}});
+route('put','/me/password','any',async q=>{if(!await bcrypt.compare(String(q.body.old),q.user.hash))fail(400,'كلمة المرور الحالية خطأ');await newPass(q.user._id,q.body.password,q.user.pv||0)});
+route('put','/users/:id/password','admin',async q=>{const u=await c('users').findOne({_id:id(q.params.id),role:'teacher'});if(!u)fail(404,'غير موجود');await newPass(u._id,q.body.password,u.pv||0)});
+route('get','/audit','admin',()=>c('audit').find().sort({at:-1}).limit(200).toArray());
+route('get','/backup','admin',async q=>{const data={};for(const{name}of await db.listCollections().toArray())data[name]=await c(name).find().toArray();
+ await c('audit').insertOne({uid:q.user._id,action:'BACKUP',at:new Date()});return require('mongodb').BSON.EJSON.serialize(data,{relaxed:false})});
+route('put','/classes/:id','teacher',async q=>{const k=await myClass(q,true);await c('classes').updateOne({_id:k.cid},{$set:{name:text(q.body.name),subject:text(q.body.subject)}})});
+// تعديل الاسم يخص تسجيل السنة الحالية فقط، فلا يتغير الأرشيف
+route('put','/classes/:id/students/:eid','teacher',async q=>{const k=await myClass(q,true);const r=await c('enrollments').updateOne({...k,_id:id(q.params.eid)},{$set:{name:text(q.body.name)}});if(!r.matchedCount)fail(404,'التلميذ غير موجود')});
+const pastStudents=async k=>{const taken=(await c('enrollments').find({uid:k.uid,yid:k.yid}).toArray()).map(e=>e.sid);
+ return c('enrollments').aggregate([{$match:{uid:k.uid,yid:{$ne:k.yid},sid:{$nin:taken}}},{$sort:{_id:1}},{$group:{_id:'$sid',name:{$last:'$name'},cid:{$last:'$cid'}}},
+  {$lookup:{from:'classes',localField:'cid',foreignField:'_id',as:'k'}},{$project:{name:1,cls:{$first:'$k.name'}}},{$sort:{cls:1,name:1}}]).toArray()};
+route('get','/classes/:id/past','teacher',async q=>pastStudents(await myClass(q,true)));
+route('post','/classes/:id/carry','teacher',async q=>{const k=await myClass(q,true),want=new Set([].concat(q.body.ids).map(String));
+ const docs=(await pastStudents(k)).filter(p=>want.has(String(p._id))).map(p=>({...k,sid:p._id,name:p.name}));if(docs.length)await c('enrollments').insertMany(docs)});
+route('put','/years/:id/close','admin',async q=>{await c('years').updateOne({_id:id(q.params.id)},{$set:{current:false,closed:true}})});
+(async()=>{db=(await new MongoClient(MONGODB_URI).connect()).db('ostadh');
+ await c('users').createIndex({username:1},{unique:true});await c('years').createIndex({name:1},{unique:true});
+ await c('attendance').createIndex({uid:1,yid:1,date:1,slot:1},{unique:true});
+ await c('logs').createIndex({uid:1,yid:1,date:1,slot:1},{unique:true});
+ if(!await c('users').findOne({role:'admin'})){if((ADMIN_PASSWORD||'').length<8)throw Error('ADMIN_PASSWORD: 8 أحرف على الأقل');
+  await c('users').insertOne({name:'الإدارة',username:'admin',hash:await bcrypt.hash(ADMIN_PASSWORD,10),role:'admin',active:true})}
+ app.listen(PORT)})();

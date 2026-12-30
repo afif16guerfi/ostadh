@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: ostadh-mutamayiz
+    runtime: node
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - {key: MONGODB_URI, sync: false}
+      - {key: JWT_SECRET, generateValue: true}
+      - {key: ADMIN_PASSWORD, sync: false}
